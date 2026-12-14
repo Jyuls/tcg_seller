@@ -116,12 +116,6 @@ async function storeOutgoing(
     .eq('id', conversationId)
 }
 
-function isWindowOpen(conversation: Record<string, unknown>) {
-  const value = conversation.can_message_until
-  if (!value) return false
-  return new Date(String(value)).getTime() > Date.now()
-}
-
 async function processConversation(
   client: ReturnType<typeof adminClient>,
   page: Record<string, any>,
@@ -130,17 +124,6 @@ async function processConversation(
   text: string,
   imageUrls: string[] = [],
 ) {
-  if (!isWindowOpen(conversation)) {
-    await client.from('alerts').insert({
-      owner_id: page.owner_id,
-      page_id: page.id,
-      severity: 'warning',
-      kind: 'messenger_window_closed',
-      title: 'Ventana de Messenger cerrada',
-      body: `No se pudo enviar a ${conversation.messenger_psid}.`,
-    })
-    return { sent: false, reason: 'closed_window' }
-  }
   try {
     for (const imageUrl of imageUrls) {
       await sendImage(page.meta_page_id, token, conversation.messenger_psid, imageUrl)
@@ -164,6 +147,10 @@ async function processConversation(
   }
 }
 
+function isMessengerWindowError(reason: unknown) {
+  return /window|24.?hour|24 horas|ventana/i.test(String(reason ?? ''))
+}
+
 async function processOrderConfirmation(
   client: ReturnType<typeof adminClient>,
   page: Record<string, any>,
@@ -175,7 +162,7 @@ async function processOrderConfirmation(
   imageUrls: string[] = [],
 ) {
   const result = await processConversation(client, page, token, conversation, text, imageUrls)
-  if (result.sent || result.reason !== 'closed_window') {
+  if (result.sent || !isMessengerWindowError(result.reason)) {
     return { ...result, photos_sent: result.sent ? imageUrls.length : 0 }
   }
   try {
@@ -329,6 +316,98 @@ Deno.serve(async (req) => {
         imageUrls,
       )
       return response({ ok: true, ...result })
+    }
+
+    if (action === 'bulk_order_breakdown') {
+      const deliveryLocationId = body.delivery_location_id ? String(body.delivery_location_id) : null
+      let query = client
+        .from('orders')
+        .select('id,total,customer_id,customers(display_name),order_items(source_label,price,photo_storage_path)')
+        .eq('owner_id', user.id)
+        .eq('page_id', page.id)
+        .eq('delivery_status', 'pending')
+      if (deliveryLocationId) query = query.eq('delivery_location_id', deliveryLocationId)
+      const { data: orders, error } = await query.order('created_at', { ascending: true })
+      if (error) throw error
+      let sent = 0
+      let failed = 0
+      let skipped = 0
+      const failureReasons: Record<string, number> = {}
+      for (const order of orders ?? []) {
+        const { data: conversation } = await client
+          .from('conversations')
+          .select()
+          .eq('owner_id', user.id)
+          .eq('page_id', page.id)
+          .eq('customer_id', order.customer_id)
+          .order('last_message_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+        if (!conversation) {
+          skipped++
+          continue
+        }
+        const items = Array.isArray(order.order_items) ? order.order_items : []
+        const lines = items.map((item: Record<string, any>) =>
+          `- ${item.source_label ?? 'Articulo'}: $${item.price ?? 0}`,
+        )
+        const text = [
+          `Hola ${order.customers?.display_name ?? 'cliente'}, este es el desglose de tu pedido:`,
+          ...(lines.length ? lines : ['No hay articulos detallados.']),
+          `Total: $${order.total ?? 0}`,
+        ].join('\n')
+        const photoPaths = items
+          .map((item: Record<string, any>) => item.photo_storage_path)
+          .filter((path: unknown): path is string => typeof path === 'string' && path.trim().length > 0)
+        const imageUrls = await imageUrlsFromBody(client, page, { attachment_storage_paths: photoPaths })
+        const result = await processConversation(client, page, token, conversation, text, imageUrls)
+        if (result.sent) sent++
+        else if (result.reason === 'closed_window') skipped++
+        else {
+          failed++
+          const reason = String(result.reason ?? 'Error desconocido')
+          failureReasons[reason] = (failureReasons[reason] ?? 0) + 1
+        }
+      }
+      return response({ ok: true, total: (orders ?? []).length, sent, failed, skipped, failure_reasons: failureReasons })
+    }
+
+    if (action === 'order_breakdown') {
+      const orderId = String(body.order_id ?? '')
+      if (!orderId) return response({ error: 'Falta el ID del pedido.' }, 400)
+      const { data: order, error } = await client
+        .from('orders')
+        .select('id,total,customer_id,customers(display_name),order_items(source_label,price,photo_storage_path)')
+        .eq('id', orderId)
+        .eq('owner_id', user.id)
+        .eq('page_id', page.id)
+        .single()
+      if (error) throw error
+      const { data: conversation, error: conversationError } = await client
+        .from('conversations')
+        .select()
+        .eq('owner_id', user.id)
+        .eq('page_id', page.id)
+        .eq('customer_id', order.customer_id)
+        .order('last_message_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      if (conversationError) throw conversationError
+      if (!conversation) return response({ sent: false, reason: 'No hay conversacion de Messenger para este cliente.' })
+      const items = Array.isArray(order.order_items) ? order.order_items : []
+      const lines = items.map((item: Record<string, any>) =>
+        `- ${item.source_label ?? 'Articulo'}: $${item.price ?? 0}`,
+      )
+      const text = [
+        `Hola ${order.customers?.display_name ?? 'cliente'}, este es el desglose de tu pedido:`,
+        ...(lines.length ? lines : ['No hay articulos detallados.']),
+        `Total: $${order.total ?? 0}`,
+      ].join('\n')
+      const photoPaths = items
+        .map((item: Record<string, any>) => item.photo_storage_path)
+        .filter((path: unknown): path is string => typeof path === 'string' && path.trim().length > 0)
+      const imageUrls = await imageUrlsFromBody(client, page, { attachment_storage_paths: photoPaths })
+      return response(await processConversation(client, page, token, conversation, text, imageUrls))
     }
 
     if (action === 'bulk_delivery_reminder' || action === 'bulk_arrival_notice') {

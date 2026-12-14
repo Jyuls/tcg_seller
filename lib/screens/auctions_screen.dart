@@ -103,6 +103,81 @@ class _AuctionsScreenState extends ConsumerState<AuctionsScreen> {
     ref.invalidate(publicationsProvider);
   }
 
+  Future<void> extendAuction(AuctionPublication publication) async {
+    final now = DateTime.now();
+    final firstDate = DateTime(now.year, now.month, now.day);
+    final initialDate = publication.endsAt.isAfter(now)
+        ? publication.endsAt
+        : now.add(const Duration(days: 1));
+    final date = await showDatePicker(
+      context: context,
+      initialDate: DateTime(
+        initialDate.year,
+        initialDate.month,
+        initialDate.day,
+      ),
+      firstDate: firstDate,
+      lastDate: DateTime(now.year + 5),
+      helpText: 'Elige el nuevo día de finalización',
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(publication.endsAt),
+      helpText: 'Elige la nueva hora de finalización',
+    );
+    if (time == null || !mounted) return;
+    final newEnd = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
+    );
+    if (!newEnd.isAfter(publication.endsAt)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Elige una fecha y hora posterior al cierre actual.'),
+        ),
+      );
+      return;
+    }
+    final updatedBody = await showDialog<String>(
+      context: context,
+      builder: (_) => _EditAuctionMessageDialog(
+        initialMessage: publication.body,
+      ),
+    );
+    if (updatedBody == null || !mounted) return;
+    if (updatedBody.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('El texto de Facebook no puede quedar vacío.'),
+        ),
+      );
+      return;
+    }
+    try {
+      await ref
+          .read(repositoryProvider)
+          .extendAuction(publication.id, newEnd, updatedBody);
+      ref.invalidate(publicationsProvider);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Se actualizó la finalización y el cierre automático.'),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo extender la subasta: $error')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final publications = ref.watch(publicationsProvider);
@@ -226,6 +301,7 @@ class _AuctionsScreenState extends ConsumerState<AuctionsScreen> {
                             },
                             onRetry: () => retryPublication(publication),
                             onDelete: () => deleteFromFacebook(publication),
+                            onExtend: () => extendAuction(publication),
                           ),
                         ),
                       )
@@ -240,18 +316,73 @@ class _AuctionsScreenState extends ConsumerState<AuctionsScreen> {
   }
 }
 
+class _EditAuctionMessageDialog extends StatefulWidget {
+  final String initialMessage;
+  const _EditAuctionMessageDialog({required this.initialMessage});
+
+  @override
+  State<_EditAuctionMessageDialog> createState() =>
+      _EditAuctionMessageDialogState();
+}
+
+class _EditAuctionMessageDialogState extends State<_EditAuctionMessageDialog> {
+  late final TextEditingController controller;
+
+  @override
+  void initState() {
+    super.initState();
+    controller = TextEditingController(text: widget.initialMessage);
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Actualizar texto de Facebook'),
+    content: SizedBox(
+      width: 520,
+      child: TextField(
+        controller: controller,
+        autofocus: true,
+        minLines: 6,
+        maxLines: 12,
+        decoration: const InputDecoration(
+          helperText: 'Edita el mensaje para indicar la nueva fecha de cierre.',
+          border: OutlineInputBorder(),
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancelar'),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.pop(context, controller.text.trim()),
+        child: const Text('Guardar cambios'),
+      ),
+    ],
+  );
+}
+
 class _PublicationCard extends ConsumerWidget {
   final AuctionPublication publication;
   final VoidCallback onOpen;
   final VoidCallback onArchive;
   final VoidCallback onRetry;
   final VoidCallback onDelete;
+  final VoidCallback onExtend;
   const _PublicationCard({
     required this.publication,
     required this.onOpen,
     required this.onArchive,
     required this.onRetry,
     required this.onDelete,
+    required this.onExtend,
   });
 
   @override
@@ -309,8 +440,18 @@ class _PublicationCard extends ConsumerWidget {
                         if (value == 'archive') onArchive();
                         if (value == 'retry') onRetry();
                         if (value == 'delete') onDelete();
+                        if (value == 'extend') onExtend();
                       },
                       itemBuilder: (_) => [
+                        if (publication.isAuction &&
+                            publication.status == PublicationStatus.active)
+                          const PopupMenuItem(
+                            value: 'extend',
+                            child: ListTile(
+                              leading: Icon(Icons.event_available_outlined),
+                              title: Text('Extender subasta'),
+                            ),
+                          ),
                         if (publication.status == PublicationStatus.failed)
                           const PopupMenuItem(
                             value: 'retry',

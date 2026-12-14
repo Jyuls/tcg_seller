@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -50,6 +50,36 @@ class _CustomerAvatar extends ConsumerWidget {
 
 class _UsersScreenState extends ConsumerState<UsersScreen> {
   final search = TextEditingController();
+  bool syncingMessenger = false;
+
+  Future<void> syncMessengerCustomers() async {
+    if (syncingMessenger) return;
+    setState(() => syncingMessenger = true);
+    try {
+      final result = await ref.read(repositoryProvider).syncMessagesFromMeta();
+      ref.invalidate(customersProvider);
+      if (!mounted) return;
+      final imported = result['customers_created'] as int? ?? 0;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            imported > 0
+                ? 'Messenger sincronizado. Se agregaron $imported cliente(s).'
+                : 'Messenger sincronizado. No había clientes nuevos.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo sincronizar Messenger: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => syncingMessenger = false);
+    }
+  }
+
   @override
   void dispose() {
     search.dispose();
@@ -78,7 +108,7 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
         (locations.isEmpty ? null : locations.first['id'] as String);
     var deliveryMode = customer?.preferredDeliveryMode ?? 'general';
     int? zone = customer?.preferredDeliveryZone;
-    File? picture;
+    Uint8List? picture;
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -90,7 +120,7 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
               children: [
                 CircleAvatar(
                   radius: 38,
-                  backgroundImage: picture == null ? null : FileImage(picture!),
+                  backgroundImage: picture == null ? null : MemoryImage(picture!),
                   child: picture == null
                       ? const Icon(Icons.person_outline, size: 34)
                       : null,
@@ -102,7 +132,8 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
                       imageQuality: 88,
                     );
                     if (selected != null) {
-                      setDialog(() => picture = File(selected.path));
+                      final bytes = await selected.readAsBytes();
+                      setDialog(() => picture = bytes);
                     }
                   },
                   icon: const Icon(Icons.add_a_photo_outlined),
@@ -282,9 +313,26 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
             SectionTitle(
               title: 'Clientes',
               subtitle: 'Personas detectadas o registradas manualmente.',
-              trailing: IconButton.filled(
-                onPressed: () => edit(),
-                icon: const Icon(Icons.person_add),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Sincronizar usuarios de Messenger',
+                    onPressed: syncingMessenger ? null : syncMessengerCustomers,
+                    icon: syncingMessenger
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.sync),
+                  ),
+                  IconButton.filled(
+                    tooltip: 'Crear cliente',
+                    onPressed: () => edit(),
+                    icon: const Icon(Icons.person_add),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 16),

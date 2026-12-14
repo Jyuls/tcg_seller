@@ -6,15 +6,9 @@ import {
   pageToken,
   response,
 } from '../_shared/core.ts'
+import { parseBidAmount, recomputeAuctionItemBids } from '../_shared/auction_bids.ts'
 
 type Client = ReturnType<typeof adminClient>
-
-function validAmount(message: string) {
-  const match = message.match(/^\s*\$?\s*([0-9]+)\s*(?:pesos?|mxn)?\s*$/i)
-  if (!match) return null
-  const amount = Number(match[1])
-  return Number.isSafeInteger(amount) ? amount : null
-}
 
 function pagePathFromUrl(url: string) {
   return url.replace(/^https:\/\/graph\.facebook\.com\/v[0-9.]+\//, '')
@@ -55,20 +49,7 @@ async function storeCommentAndBid(
   raw: Record<string, any>,
 ) {
   const created = new Date(raw.created_time as string)
-  const amount = validAmount(String(raw.message ?? ''))
-  const beforeClose = created.getTime() < new Date(publication.ends_at).getTime()
-  const onGrid =
-    amount !== null &&
-    amount >= publication.starting_bid &&
-    (amount - publication.starting_bid) % publication.bid_increment === 0
-  const isValid = amount !== null && beforeClose && onGrid
-  const rejection = amount === null
-    ? 'format'
-    : !beforeClose
-    ? 'after_close'
-    : !onGrid
-    ? 'minimum_bid'
-    : null
+  const amount = parseBidAmount(String(raw.message ?? ''))
   const { data: stored, error } = await client
     .from('meta_comments')
     .upsert(
@@ -93,32 +74,12 @@ async function storeCommentAndBid(
         publication_item_id: item.id,
         amount,
         meta_created_at: created.toISOString(),
-        is_valid: isValid,
-        rejection_reason: rejection,
+        is_valid: false,
+        rejection_reason: null,
       },
       { onConflict: 'comment_id' },
     )
   }
-}
-
-async function refreshWinner(client: Client, itemId: string) {
-  const { data: highest } = await client
-    .from('bids')
-    .select('comment_id,amount')
-    .eq('publication_item_id', itemId)
-    .eq('is_valid', true)
-    .order('amount', { ascending: false })
-    .order('meta_created_at', { ascending: true })
-    .limit(1)
-    .maybeSingle()
-  await client
-    .from('publication_items')
-    .update({
-      winning_comment_id: highest?.comment_id ?? null,
-      winning_amount: highest?.amount ?? null,
-      resolution_status: 'open',
-    })
-    .eq('id', itemId)
 }
 
 async function syncOne(client: Client, publicationId: string, ownerId: string) {
@@ -169,7 +130,7 @@ async function syncOne(client: Client, publicationId: string, ownerId: string) {
       .from('publication_items')
       .update({ comment_count: comments.length })
       .eq('id', item.id)
-    await refreshWinner(client, item.id)
+    await recomputeAuctionItemBids(client, publication, item.id)
   }
 
   return {
@@ -198,7 +159,7 @@ Deno.serve(async (req) => {
       .eq('publication_type', 'auction')
       .in('status', ['active', 'ended', 'review'])
       .order('created_at', { ascending: false })
-      .limit(20)
+      .limit(100)
     if (error) throw error
     const results = []
     for (const publication of publications ?? []) {

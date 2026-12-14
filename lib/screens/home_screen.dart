@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/intl.dart';
 
 import '../app/app_state.dart';
 import '../app/providers.dart';
@@ -16,13 +17,16 @@ class HomeScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final publications =
         ref.watch(publicationsProvider).asData?.value ?? const [];
-    final orders = ref.watch(ordersProvider).asData?.value ?? const [];
+    final pendingOrders =
+        ref.watch(pendingOrderCountProvider).asData?.value ?? 0;
+    final weeklySales = ref.watch(weeklySalesSummaryProvider);
     final alerts = ref.watch(alertsProvider).asData?.value ?? const [];
     final selectedPage = ref.watch(selectedPageProvider).asData?.value;
     return RefreshIndicator(
       onRefresh: () async {
         ref.invalidate(publicationsProvider);
-        ref.invalidate(ordersProvider);
+        ref.invalidate(pendingOrderCountProvider);
+        ref.invalidate(weeklySalesSummaryProvider);
         ref.invalidate(alertsProvider);
       },
       child: ListView(
@@ -104,6 +108,52 @@ class HomeScreen extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
+                  'Ventas de la semana',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Lunes a domingo',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 14),
+                weeklySales.when(
+                  loading: () => const LinearProgressIndicator(),
+                  error: (_, _) => const Text('No se pudo cargar el resumen.'),
+                  data: (summary) {
+                    final currency = NumberFormat.currency(
+                      locale: 'es_MX',
+                      symbol: '\$',
+                      decimalDigits: 0,
+                    );
+                    return Column(
+                      children: [
+                        _SummaryRow(
+                          icon: Icons.point_of_sale_outlined,
+                          label: 'Ventas totales',
+                          value: currency.format(summary['sales'] ?? 0),
+                        ),
+                        const SizedBox(height: 10),
+                        _SummaryRow(
+                          icon: Icons.money_off_outlined,
+                          label: 'Falta por cobrar',
+                          value: currency.format(summary['to_collect'] ?? 0),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
                   'Resumen de hoy',
                   style: Theme.of(
                     context,
@@ -121,7 +171,7 @@ class HomeScreen extends ConsumerWidget {
                   icon: Icons.inventory_2,
                   label: 'Pedidos por entregar',
                   value:
-                      '${orders.where((item) => item.deliveryStatus == 'pending').length}',
+                      pendingOrders.toString(),
                 ),
                 const SizedBox(height: 10),
                 _SummaryRow(

@@ -68,7 +68,19 @@ export async function graph(path: string, token: string, options: RequestInit = 
   const url = `${graphBase}/${path}${separator}access_token=${encodeURIComponent(token)}`
   const result = await fetch(url, options)
   const payload = await result.json()
-  if (!result.ok || payload.error) throw new Error(payload.error?.message ?? `Meta respondió ${result.status}`)
+  if (!result.ok || payload.error) {
+    const metaError = payload.error ?? {}
+    const error = new Error(metaError.message ?? `Meta respondió ${result.status}`)
+    Object.assign(error, {
+      code: metaError.code,
+      error_subcode: metaError.error_subcode,
+      error_user_title: metaError.error_user_title,
+      error_user_msg: metaError.error_user_msg,
+      fbtrace_id: metaError.fbtrace_id,
+      http_status: result.status,
+    })
+    throw error
+  }
   return payload
 }
 

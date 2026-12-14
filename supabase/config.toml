@@ -1,4 +1,4 @@
-project_id = "jmoacqfkefpcwxjfvrqc"
+project_id = "nagcnefqvcadjfnguywt"
 
 [functions.meta-connect]
 verify_jwt = false
@@ -17,6 +17,9 @@ verify_jwt = false
 
 [functions.import-page-posts]
 verify_jwt = true
+
+[functions.resolve-auction-image]
+verify_jwt = false
 
 [functions.legal]
 verify_jwt = false

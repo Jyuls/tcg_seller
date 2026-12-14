@@ -1,5 +1,6 @@
-﻿import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -10,6 +11,18 @@ import '../widgets/app_card.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/section_title.dart';
 
+String? _orderItemPhotoPath(Map<String, dynamic> item) {
+  final publicationItem = item['publication_items'] as Map<String, dynamic>?;
+  final auctionPath = publicationItem?['storage_path'] as String?;
+  if (auctionPath != null && auctionPath.isNotEmpty) return auctionPath;
+  final directPath = item['photo_storage_path'] as String?;
+  return directPath?.isNotEmpty == true ? directPath : null;
+}
+
+bool _orderItemHasPhoto(Map<String, dynamic> item) =>
+    _orderItemPhotoPath(item) != null ||
+    (item['publication_item_id'] as String?)?.isNotEmpty == true;
+
 class OrdersScreen extends ConsumerStatefulWidget {
   const OrdersScreen({super.key});
   @override
@@ -19,6 +32,12 @@ class OrdersScreen extends ConsumerStatefulWidget {
 class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   String filter = 'pending';
   final search = TextEditingController();
+
+  Future<void> refreshOrders() async {
+    await ref.read(ordersProvider.notifier).refresh();
+    ref.invalidate(pendingOrderCountProvider);
+  }
+
   @override
   void dispose() {
     search.dispose();
@@ -58,12 +77,44 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       }
       return;
     }
-    if (action == 'paid') await repo.markOrderPaid(order.id);
-    if (action == 'delivered') await repo.markOrderDelivered(order.id);
-    if (action == 'cancelled') await repo.cancelOrder(order.id);
-    if (action == 'pack') await repo.packOrderNext(order.id);
-    if (action == 'unpack') await repo.unpackOrder(order.id);
-    ref.invalidate(ordersProvider);
+    if (action == 'breakdown') {
+      try {
+        final result = await repo.sendOrderBreakdown(order);
+        if (mounted) {
+          final photosSent = result['photos_sent'] as int? ?? 0;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                photosSent > 0
+                    ? 'Desglose enviado con $photosSent foto(s).'
+                    : 'Desglose enviado.',
+              ),
+            ),
+          );
+        }
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('No se pudo enviar el desglose: $error')),
+          );
+        }
+      }
+      return;
+    }
+    try {
+      if (action == 'paid') await repo.markOrderPaid(order.id);
+      if (action == 'delivered') await repo.markOrderDelivered(order.id);
+      if (action == 'cancelled') await repo.cancelOrder(order.id);
+      if (action == 'pack') await repo.packOrderNext(order.id);
+      if (action == 'unpack') await repo.unpackOrder(order.id);
+      await refreshOrders();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo actualizar el pedido: $error')),
+        );
+      }
+    }
   }
 
   Future<void> editDelivery(OrderSummary order) async {
@@ -168,7 +219,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         boothNumber: requiresBooth() ? boothNumber : null,
         notes: notes.text,
       );
-      ref.invalidate(ordersProvider);
+      await refreshOrders();
     }
     booth.dispose();
     notes.dispose();
@@ -394,9 +445,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               ListTile(
-                leading: const Icon(Icons.photo_camera),
+                leading: Icon(Icons.photo_camera, color: kIsWeb ? Colors.grey : null),
                 title: const Text('Tomar foto'),
-                onTap: () => Navigator.pop(context, ImageSource.camera),
+                onTap: kIsWeb ? null : () => Navigator.pop(context, ImageSource.camera),
               ),
               ListTile(
                 leading: const Icon(Icons.photo_library),
@@ -418,7 +469,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           customer: customers.firstWhere(
             (customer) => customer.id == customerId,
           ),
-          image: File(photo.path),
+          image: await photo.readAsBytes(),
           sourceLabel: source.text,
           price: amount,
           deliveryLocationId: locationId,
@@ -429,7 +480,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           locationHelpText: helpText.text,
           deliveryNotes: notes.text,
         );
-        ref.invalidate(ordersProvider);
+        await refreshOrders();
       }
     }
     source.dispose();
@@ -490,7 +541,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         ),
       ),
     );
-    ref.invalidate(ordersProvider);
+    await refreshOrders();
   }
 
   Future<void> sendBulk(String action) async {
@@ -515,13 +566,16 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     );
     final description = TextEditingController();
     final until = TextEditingController();
-    File? image;
+    Uint8List? image;
     Future<void> pickImage(StateSetter setDialog, ImageSource source) async {
       final selected = await ImagePicker().pickImage(
         source: source,
         imageQuality: 88,
       );
-      if (selected != null) setDialog(() => image = File(selected.path));
+      if (selected != null) {
+        final bytes = await selected.readAsBytes();
+        setDialog(() => image = bytes);
+      }
     }
 
     final confirmed = await showDialog<bool>(
@@ -531,13 +585,19 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           title: Text(
             action == 'bulk_delivery_reminder'
                 ? 'Recordar entrega'
-                : 'Ya estoy en ubicaciÃ³n',
+                : action == 'bulk_arrival_notice'
+                ? 'Ya estoy en ubicación'
+                : 'Mandar desglose',
           ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (locations.isNotEmpty)
+                if (action == 'bulk_order_breakdown')
+                  const Text(
+                    'Se enviara un mensaje por cada pedido pendiente, con sus fotos, articulos y total.',
+                  ),
+                if (action != 'bulk_order_breakdown' && locations.isNotEmpty)
                   DropdownButtonFormField<String>(
                     initialValue: locationId,
                     decoration: const InputDecoration(
@@ -568,22 +628,25 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                       );
                     }),
                   ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: detail,
-                  maxLines: 3,
-                  decoration: const InputDecoration(
-                    labelText: 'Detalle de entrega',
+                if (action != 'bulk_order_breakdown') ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: detail,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: 'Detalle de entrega',
+                    ),
                   ),
-                ),
+                ],
                 if (action == 'bulk_arrival_notice') ...[
                   const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: () =>
-                              pickImage(setDialog, ImageSource.camera),
+                          onPressed: kIsWeb
+                              ? null
+                              : () => pickImage(setDialog, ImageSource.camera),
                           icon: const Icon(Icons.photo_camera),
                           label: const Text('Foto'),
                         ),
@@ -603,7 +666,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     const SizedBox(height: 10),
                     ClipRRect(
                       borderRadius: BorderRadius.circular(16),
-                      child: Image.file(image!, height: 120, fit: BoxFit.cover),
+                      child: Image.memory(image!, height: 120, fit: BoxFit.cover),
                     ),
                   ],
                   const SizedBox(height: 10),
@@ -641,17 +704,25 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       try {
         final result = await repo.sendBulkOrderMessage(
           action: action,
-          deliveryLocationId: locationId,
+          deliveryLocationId: action == 'bulk_order_breakdown'
+              ? null
+              : locationId,
           deliveryDetail: detail.text,
           description: description.text,
           until: until.text,
           image: image,
         );
         if (mounted) {
+          final failureReasons = result['failure_reasons'];
+          final failureMessage = failureReasons is Map && failureReasons.isNotEmpty
+              ? ' Motivo: ${failureReasons.keys.first}'
+              : '';
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                'Enviados: ${result['sent'] ?? 0}. Fallidos: ${result['failed'] ?? 0}.',
+                (result['total'] ?? 0) == 0
+                    ? 'No hay pedidos pendientes para enviar.'
+                    : 'Enviados: ${result['sent'] ?? 0}. Fallidos: ${result['failed'] ?? 0}. Omitidos: ${result['skipped'] ?? 0}.$failureMessage',
               ),
             ),
           );
@@ -704,7 +775,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       await ref.read(repositoryProvider).removeOrderItem(item);
       if (!context.mounted) return;
       Navigator.pop(context);
-      ref.invalidate(ordersProvider);
+      await refreshOrders();
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('ArtÃ­culo eliminado.')));
@@ -747,15 +818,149 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
           ),
           if (order.deliveryNotes.isNotEmpty) Text(order.deliveryNotes),
           const Divider(height: 28),
+          if (order.items.isNotEmpty) ...[
+            Text(
+              'Fotos del pedido',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 10),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: order.items.length,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: .9,
+              ),
+              itemBuilder: (context, index) {
+                final item = order.items[index];
+                if (!_orderItemHasPhoto(item)) {
+                  return AppCard(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.image_not_supported_outlined),
+                        const SizedBox(height: 8),
+                        Text(
+                          item['source_label'] as String? ?? 'Artículo',
+                          textAlign: TextAlign.center,
+                        ),
+                        const Text('Sin ruta de foto en este pedido.'),
+                      ],
+                    ),
+                  );
+                }
+                return FutureBuilder<String>(
+                  future: ref
+                      .read(repositoryProvider)
+                      .signedOrderItemImageUrl(item)
+                      .timeout(const Duration(seconds: 15)),
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return AppCard(
+                        child: Center(
+                          child: Text(
+                            'No se pudo cargar la foto: ${snapshot.error}',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      );
+                    }
+                    if (!snapshot.hasData) {
+                      return const AppCard(
+                        child: Center(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      );
+                    }
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: () => showDialog<void>(
+                        context: context,
+                        builder: (context) => Dialog.fullscreen(
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: InteractiveViewer(
+                                  child: Center(
+                                    child: Image.network(
+                                      snapshot.data!,
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, _, error) => Center(
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(24),
+                                          child: Text(
+                                            'No se pudo descargar la imagen: $error',
+                                            textAlign: TextAlign.center,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              SafeArea(
+                                child: Align(
+                                  alignment: Alignment.topRight,
+                                  child: IconButton.filledTonal(
+                                    onPressed: () => Navigator.pop(context),
+                                    icon: const Icon(Icons.close),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      child: AppCard(
+                        padding: EdgeInsets.zero,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                child: Image.network(
+                                  snapshot.data!,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, _, _) => const Center(
+                                    child: Icon(Icons.broken_image_outlined),
+                                  ),
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.all(8),
+                                child: Text(
+                                  item['source_label'] as String? ?? 'Artículo',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.labelMedium,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+            const Divider(height: 28),
+          ],
           ...order.items.map(
             (item) => ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: item['photo_storage_path'] == null
+              leading: !_orderItemHasPhoto(item)
                   ? const CircleAvatar(child: Icon(Icons.style))
                   : FutureBuilder<String>(
                       future: ref
                           .read(repositoryProvider)
-                          .signedImageUrl(item['photo_storage_path'] as String),
+                          .signedOrderItemImageUrl(item),
                       builder: (context, snapshot) => CircleAvatar(
                         backgroundImage: snapshot.hasData
                             ? NetworkImage(snapshot.data!)
@@ -788,69 +993,95 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   @override
   Widget build(BuildContext context) {
     final async = ref.watch(ordersProvider);
+    final allOrders = async.valueOrNull ?? const <OrderSummary>[];
+    final pendingCount = allOrders
+        .where((order) => order.deliveryStatus == 'pending')
+        .length;
     return Scaffold(
       body: RefreshIndicator(
-        onRefresh: () async => ref.invalidate(ordersProvider),
-        child: ListView(
-          padding: const EdgeInsets.all(18),
-          children: [
-            SectionTitle(
-              title: 'Pedidos',
-              subtitle: 'Ganancias agrupadas por cliente y entrega.',
-              trailing: IconButton.filled(
-                onPressed: createManual,
-                icon: const Icon(Icons.add),
+        onRefresh: refreshOrders,
+        child: CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SectionTitle(
+                      title: 'Pedidos',
+                      subtitle:
+                          '$pendingCount pendientes · ${allOrders.length} pedidos cargados',
+                      trailing: IconButton.filled(
+                        onPressed: createManual,
+                        icon: const Icon(Icons.add),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: search,
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: 'Buscar pedidos...',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'pending', label: Text('Pendientes')),
+                        ButtonSegment(value: 'delivered', label: Text('Entregados')),
+                        ButtonSegment(value: 'cancelled', label: Text('Cancelados')),
+                      ],
+                      selected: {filter},
+                      onSelectionChanged: (value) =>
+                          setState(() => filter = value.first),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          onPressed: () => sendBulk('bulk_delivery_reminder'),
+                          icon: const Icon(Icons.mark_email_unread_outlined),
+                          label: const Text('Recordar entrega'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: () => sendBulk('bulk_arrival_notice'),
+                          icon: const Icon(Icons.location_on_outlined),
+                          label: const Text('Ya estoy en ubicación'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: () => sendBulk('bulk_order_breakdown'),
+                          icon: const Icon(Icons.receipt_long_outlined),
+                          label: const Text('Mandar desglose'),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: assignAuctionItem,
+                          icon: const Icon(Icons.gavel),
+                          label: const Text('Asignar subasta'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: search,
-              onChanged: (_) => setState(() {}),
-              decoration: const InputDecoration(
-                prefixIcon: Icon(Icons.search),
-                hintText: 'Buscar pedidos...',
-              ),
-            ),
-            const SizedBox(height: 12),
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'pending', label: Text('Pendientes')),
-                ButtonSegment(value: 'delivered', label: Text('Entregados')),
-                ButtonSegment(value: 'cancelled', label: Text('Cancelados')),
-              ],
-              selected: {filter},
-              onSelectionChanged: (value) =>
-                  setState(() => filter = value.first),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: () => sendBulk('bulk_delivery_reminder'),
-                  icon: const Icon(Icons.mark_email_unread_outlined),
-                  label: const Text('Recordar entrega'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: () => sendBulk('bulk_arrival_notice'),
-                  icon: const Icon(Icons.location_on_outlined),
-                  label: const Text('Ya estoy en ubicaciÃ³n'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: assignAuctionItem,
-                  icon: const Icon(Icons.gavel),
-                  label: const Text('Asignar subasta'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
             async.when(
-              loading: () => const Center(child: CircularProgressIndicator()),
-              error: (error, _) => EmptyState(
-                icon: Icons.cloud_off,
-                title: 'No se pudieron cargar',
-                description: error.toString(),
+              skipLoadingOnRefresh: true,
+              loading: () => const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(child: CircularProgressIndicator()),
+              ),
+              error: (error, _) => SliverFillRemaining(
+                hasScrollBody: false,
+                child: EmptyState(
+                  icon: Icons.cloud_off,
+                  title: 'No se pudieron cargar',
+                  description: error.toString(),
+                ),
               ),
               data: (orders) {
                 final term = search.text.toLowerCase();
@@ -862,26 +1093,66 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                     )
                     .toList();
                 if (items.isEmpty) {
-                  return const EmptyState(
-                    icon: Icons.inventory_2_outlined,
-                    title: 'Sin pedidos',
-                    description:
-                        'AquÃ­ aparecerÃ¡n los pedidos automÃ¡ticos o manuales.',
+                  return const SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: EmptyState(
+                      icon: Icons.inventory_2_outlined,
+                      title: 'Sin pedidos',
+                      description:
+                          'Aquí aparecerán los pedidos automáticos o manuales.',
+                    ),
                   );
                 }
-                return Column(
-                  children: items
-                      .map(
-                        (order) => Padding(
+                final unpaid = items
+                    .where((order) => order.paymentStatus != 'paid')
+                    .toList();
+                final paid = items
+                    .where((order) => order.paymentStatus == 'paid')
+                    .toList();
+                final displayRows = <Object>[
+                  if (unpaid.isNotEmpty)
+                    'No pagados (' + unpaid.length.toString() + ')',
+                  ...unpaid,
+                  if (paid.isNotEmpty) 'Pagados (' + paid.length.toString() + ')',
+                  ...paid,
+                ];
+                return SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final row = displayRows[index];
+                        if (row is String) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(4, 8, 4, 10),
+                            child: Text(
+                              row,
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w800),
+                            ),
+                          );
+                        }
+                        final order = row as OrderSummary;
+                        return Padding(
+                          key: ValueKey(order.id),
                           padding: const EdgeInsets.only(bottom: 12),
                           child: _OrderCard(
                             order: order,
                             onOpen: () => detail(order),
                             onAction: (value) => action(order, value),
                           ),
-                        ),
-                      )
-                      .toList(),
+                        );
+                      },
+                      childCount: displayRows.length,
+                      findChildIndexCallback: (key) {
+                        if (key is! ValueKey<String>) return null;
+                        final index = displayRows.indexWhere(
+                          (row) => row is OrderSummary && row.id == key.value,
+                        );
+                        return index < 0 ? null : index;
+                      },
+                    ),
+                  ),
                 );
               },
             ),
@@ -955,6 +1226,11 @@ class _OrderCard extends StatelessWidget {
                   const PopupMenuItem(
                     value: 'confirm',
                     child: Text('Enviar confirmaciÃ³n'),
+                  ),
+                if (order.deliveryStatus == 'pending')
+                  const PopupMenuItem(
+                    value: 'breakdown',
+                    child: Text('Mandar desglose'),
                   ),
                 if (order.paymentStatus != 'paid')
                   const PopupMenuItem(

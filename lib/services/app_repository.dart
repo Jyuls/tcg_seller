@@ -1,8 +1,10 @@
-﻿import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 
+import '../config/supabase_config.dart';
 import '../models/app_models.dart';
 
 enum AuctionSaveMode { scheduled, publishNow }
@@ -17,7 +19,21 @@ class AuctionSaveException implements Exception {
 
 class AppRepository {
   final SupabaseClient client;
-  const AppRepository(this.client);
+  final Map<String, ({DateTime expiresAt, Future<String> url})>
+  _signedImageCache = {};
+  final Map<String, ({DateTime expiresAt, Future<String> url})>
+  _orderItemImageCache = {};
+  AppRepository(this.client);
+
+  void _trimImageCache(
+    Map<String, ({DateTime expiresAt, Future<String> url})> cache,
+  ) {
+    final now = DateTime.now();
+    cache.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
+    while (cache.length >= 200) {
+      cache.remove(cache.keys.first);
+    }
+  }
 
   User get requireUser {
     final user = client.auth.currentUser;
@@ -26,16 +42,18 @@ class AppRepository {
   }
 
   Future<void> signInWithFacebook() async {
+    final redirectTo = kIsWeb ? Uri.base.origin : SupabaseConfig.authRedirect;
     await client.auth.signInWithOAuth(
       OAuthProvider.facebook,
       scopes:
-          'public_profile,pages_show_list,pages_read_engagement,pages_read_user_content,pages_manage_posts,pages_manage_engagement,pages_manage_metadata',
+          'public_profile,pages_show_list,pages_read_engagement,pages_read_user_content,pages_manage_posts,pages_manage_engagement,pages_manage_metadata,pages_messaging',
       queryParams: const {
         'config_id': '991385223863398',
         'auth_type': 'rerequest',
         'override_default_response_type': 'true',
       },
-      authScreenLaunchMode: LaunchMode.inAppBrowserView,
+      redirectTo: redirectTo,
+      authScreenLaunchMode: LaunchMode.platformDefault,
     );
   }
 
@@ -149,7 +167,7 @@ class AppRepository {
   Future<String> createAuction({
     String? publicationId,
     required FacebookPage page,
-    required List<File> images,
+    required List<Uint8List> images,
     required String body,
     required DateTime startsAt,
     required DateTime endsAt,
@@ -194,9 +212,7 @@ class AppRepository {
     }
     try {
       for (var index = 0; index < images.length; index++) {
-        final extension = images[index].path.toLowerCase().endsWith('.png')
-            ? 'png'
-            : 'jpg';
+        const extension = 'jpg';
         final path =
             '$ownerId/$id/${index.toString().padLeft(3, '0')}.$extension';
         await client.from('publication_items').upsert({
@@ -207,7 +223,7 @@ class AppRepository {
         }, onConflict: 'publication_id,position');
         await client.storage
             .from('auction-media')
-            .upload(
+            .uploadBinary(
               path,
               images[index],
               fileOptions: const FileOptions(upsert: true),
@@ -267,7 +283,114 @@ class AppRepository {
     if (path.startsWith('http://') || path.startsWith('https://')) {
       return path;
     }
-    return client.storage.from('auction-media').createSignedUrl(path, 3600);
+    final cached = _signedImageCache[path];
+    if (cached != null && cached.expiresAt.isAfter(DateTime.now())) {
+      return cached.url;
+    }
+    _trimImageCache(_signedImageCache);
+    final url = _createSignedImageUrl(path);
+    _signedImageCache[path] = (
+      expiresAt: DateTime.now().add(const Duration(minutes: 50)),
+      url: url,
+    );
+    try {
+      return await url;
+    } catch (_) {
+      _signedImageCache.remove(path);
+      rethrow;
+    }
+  }
+
+  Future<String> _createSignedImageUrl(String path) async {
+    try {
+      return await client.storage.from('auction-media').createSignedUrl(
+        path,
+        3600,
+      );
+    } catch (storageError) {
+      try {
+        final result = await client.functions.invoke(
+          'resolve-auction-image',
+          body: {'storage_path': path},
+        );
+        final data = result.data;
+        if (data is Map && data['ok'] == true && data['url'] is String) {
+          return data['url'] as String;
+        }
+        throw StateError(
+          data is Map
+              ? data['error']?.toString() ?? 'No se pudo recuperar la foto.'
+              : 'No se pudo recuperar la foto.',
+        );
+      } catch (recoveryError) {
+        throw StateError(
+          'Storage no pudo abrir "$path" ($storageError); recuperación desde Facebook: $recoveryError',
+        );
+      }
+    }
+  }
+
+  Future<String> signedOrderItemImageUrl(Map<String, dynamic> item) async {
+    final publicationItemId = item['publication_item_id'] as String?;
+    final directPath = item['photo_storage_path'] as String?;
+    final cacheKey = publicationItemId?.isNotEmpty == true
+        ? 'publication-item:$publicationItemId'
+        : 'order-item:${item['id'] ?? directPath ?? item.hashCode}';
+    final cached = _orderItemImageCache[cacheKey];
+    if (cached != null && cached.expiresAt.isAfter(DateTime.now())) {
+      return cached.url;
+    }
+    _trimImageCache(_orderItemImageCache);
+    final future = _resolveOrderItemImageUrl(item);
+    _orderItemImageCache[cacheKey] = (
+      expiresAt: DateTime.now().add(const Duration(minutes: 50)),
+      url: future,
+    );
+    try {
+      return await future;
+    } catch (_) {
+      _orderItemImageCache.remove(cacheKey);
+      rethrow;
+    }
+  }
+
+  Future<String> _resolveOrderItemImageUrl(
+    Map<String, dynamic> item,
+  ) async {
+    final publicationItem = item['publication_items'] as Map<String, dynamic>?;
+    String? publicationStoragePath =
+        publicationItem?['storage_path'] as String?;
+    final publicationItemId = item['publication_item_id'] as String?;
+    if (publicationItemId != null && publicationItemId.isNotEmpty) {
+      final publicationRow = await client
+          .from('publication_items')
+          .select('storage_path')
+          .eq('id', publicationItemId)
+          .maybeSingle();
+      publicationStoragePath ??= publicationRow?['storage_path'] as String?;
+    }
+    final candidates = <String?>[
+      publicationStoragePath,
+      item['photo_storage_path'] as String?,
+    ]
+        .whereType<String>()
+        .map((path) => path.trim())
+        .where((path) => path.isNotEmpty)
+        .toSet();
+    if (candidates.isEmpty) {
+      throw StateError('Este artículo no tiene una ruta de imagen guardada.');
+    }
+    Object? lastError;
+    for (final path in candidates) {
+      try {
+        return await signedImageUrl(path);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw StateError(
+      'No se encontró la imagen en las rutas ${candidates.join(' | ')}: $lastError',
+    );
   }
 
   Future<void> archivePublication(String id) => client
@@ -277,15 +400,43 @@ class AppRepository {
         'archived_at': DateTime.now().toUtc().toIso8601String(),
       })
       .eq('id', id);
+
+  Future<void> extendAuction(
+    String id,
+    DateTime newEndsAt,
+    String updatedBody,
+  ) async => client.functions.invoke(
+    'automation-worker',
+    body: {
+      'action': 'extend',
+      'publication_id': id,
+      'ends_at': newEndsAt.toUtc().toIso8601String(),
+      'body': updatedBody,
+    },
+  );
+
   Future<void> deleteFromFacebook(String id) async => client.functions.invoke(
     'automation-worker',
     body: {'publication_id': id, 'action': 'delete'},
   );
   Future<void> retryMetaPublication(String id) async {
+    final ownerId = requireUser.id;
     await client
         .from('publications')
         .update({'status': 'publishing', 'last_error': null})
         .eq('id', id);
+    await client.from('automation_jobs').upsert({
+      'owner_id': ownerId,
+      'kind': 'publish_auction',
+      'entity_id': id,
+      'run_at': DateTime.now().toUtc().toIso8601String(),
+      'status': 'pending',
+      'attempts': 0,
+      'last_error': null,
+      'locked_at': null,
+      'completed_at': null,
+      'idempotency_key': 'publish:$id',
+    }, onConflict: 'idempotency_key');
     await client.functions.invoke(
       'automation-worker',
       body: {'publication_id': id, 'action': 'publish'},
@@ -315,7 +466,7 @@ class AppRepository {
     required String name,
     required String category,
     required String notes,
-    File? picture,
+    Uint8List? picture,
     String? preferredDeliveryLocationId,
     String preferredDeliveryMode = 'general',
     String? preferredFixedBoothName,
@@ -340,13 +491,11 @@ class AppRepository {
       'preferred_delivery_notes': preferredDeliveryNotes.trim(),
     };
     if (picture != null) {
-      final extension = picture.path.toLowerCase().endsWith('.png')
-          ? 'png'
-          : 'jpg';
+      const extension = 'jpg';
       final path = '${requireUser.id}/customers/$customerId.$extension';
       await client.storage
           .from('customer-media')
-          .upload(path, picture, fileOptions: const FileOptions(upsert: true));
+          .uploadBinary(path, picture, fileOptions: const FileOptions(upsert: true));
       data['picture_storage_path'] = path;
     }
     if (id == null) {
@@ -365,27 +514,42 @@ class AppRepository {
         .select(
           '*, customers(display_name), delivery_locations(name,location_help_text), order_items(*)',
         )
-        .order('created_at', ascending: false);
+        .order('created_at', ascending: true)
+        .order('id', ascending: true);
     final result = (rows as List)
         .map((row) => OrderSummary.fromJson(row as Map<String, dynamic>))
         .toList();
-    result.sort((a, b) {
-      int rank(OrderSummary order) => order.deliveryStatus == 'delivered'
-          ? 2
-          : order.deliveryStatus == 'cancelled'
-          ? 3
-          : order.paymentStatus == 'paid'
-          ? 0
-          : 1;
-      final rankCompare = rank(a).compareTo(rank(b));
-      if (rankCompare != 0) return rankCompare;
-      final packingA = a.packingPosition ?? 1 << 30;
-      final packingB = b.packingPosition ?? 1 << 30;
-      final packingCompare = packingA.compareTo(packingB);
-      if (packingCompare != 0) return packingCompare;
-      return b.id.compareTo(a.id);
-    });
     return result;
+  }
+
+  Future<int> getPendingOrdersCount() => client
+      .from('orders')
+      .count()
+      .eq('delivery_status', 'pending');
+
+  Future<Map<String, int>> getWeeklySalesSummary() async {
+    final page = await selectedPage();
+    if (page == null) return {'sales': 0, 'to_collect': 0};
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final start = today.subtract(Duration(days: today.weekday - 1));
+    final end = start.add(const Duration(days: 7));
+    final rows = await client
+        .from('orders')
+        .select('total,payment_status,delivery_status')
+        .eq('page_id', page.id)
+        .gte('created_at', start.toUtc().toIso8601String())
+        .lt('created_at', end.toUtc().toIso8601String());
+    var sales = 0;
+    var toCollect = 0;
+    for (final row in rows as List) {
+      final order = row as Map<String, dynamic>;
+      if (order['delivery_status'] == 'cancelled') continue;
+      final total = order['total'] as int? ?? 0;
+      sales += total;
+      if (order['payment_status'] != 'paid') toCollect += total;
+    }
+    return {'sales': sales, 'to_collect': toCollect};
   }
 
   Future<void> markOrderPaid(String id) => client
@@ -507,6 +671,23 @@ class AppRepository {
     return data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
   }
 
+  Future<Map<String, dynamic>> sendOrderBreakdown(OrderSummary order) async {
+    final result = await client.functions.invoke(
+      'order-messaging',
+      body: {'action': 'order_breakdown', 'order_id': order.id},
+    );
+    final data = result.data;
+    if (data is Map && data['sent'] == false) {
+      throw StateError(
+        data['reason']?.toString() ?? 'No se pudo enviar el desglose.',
+      );
+    }
+    if (data is Map && data['ok'] == false) {
+      throw StateError(data['error']?.toString() ?? 'No se pudo enviar el desglose.');
+    }
+    return data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
+  }
+
   Future<void> updateOrderDelivery({
     required String orderId,
     String? deliveryLocationId,
@@ -533,7 +714,7 @@ class AppRepository {
   Future<void> createManualOrderItem({
     required FacebookPage page,
     required Customer customer,
-    File? image,
+    Uint8List? image,
     required String sourceLabel,
     required int price,
     String? deliveryLocationId,
@@ -586,11 +767,9 @@ class AppRepository {
     }
     String? path;
     if (image != null) {
-      final extension = image.path.toLowerCase().endsWith('.png')
-          ? 'png'
-          : 'jpg';
+      const extension = 'jpg';
       path = '$ownerId/manual-orders/$orderId/${const Uuid().v4()}.$extension';
-      await client.storage.from('auction-media').upload(path, image);
+      await client.storage.from('auction-media').uploadBinary(path, image);
     }
     await client.from('order_items').insert({
       'order_id': orderId,
@@ -620,14 +799,16 @@ class AppRepository {
     return conversations;
   }
 
-  Future<void> syncMessagesFromMeta() async {
+  Future<Map<String, dynamic>> syncMessagesFromMeta() async {
     final response = await client.functions.invoke('meta-sync-messages');
     final data = response.data;
     if (data is Map && data['meta_permission_denied'] == true) {
       throw StateError(
-        'Meta aÃºn no permite leer Messenger; se mostrarÃ¡n mensajes recibidos por webhook o pruebas locales.',
+        'Facebook no autorizó leer Messenger. Desconecta y vuelve a conectar Facebook desde Ajustes para aceptar el permiso pages_messaging. Si Facebook no lo muestra, el permiso debe habilitarse para la app en Meta.',
       );
     }
+    if (data is Map) return Map<String, dynamic>.from(data);
+    return <String, dynamic>{};
   }
 
   Future<Map<String, dynamic>> testMessengerCode(String code) async {
@@ -672,7 +853,7 @@ class AppRepository {
 
   Future<void> createManualOrderFromConversation({
     required String conversationId,
-    File? image,
+    Uint8List? image,
     required String sourceLabel,
     required int price,
     String? deliveryLocationId,
@@ -713,12 +894,10 @@ class AppRepository {
     String? attachmentPath;
     if (image != null) {
       final ownerId = requireUser.id;
-      final extension = image.path.toLowerCase().endsWith('.png')
-          ? 'png'
-          : 'jpg';
+      const extension = 'jpg';
       attachmentPath =
           '$ownerId/chat-order-confirmations/${const Uuid().v4()}.$extension';
-      await client.storage.from('auction-media').upload(attachmentPath, image);
+      await client.storage.from('auction-media').uploadBinary(attachmentPath, image);
     }
     String? locationName;
     if (deliveryLocationId != null) {
@@ -951,16 +1130,14 @@ class AppRepository {
     required String deliveryDetail,
     String description = '',
     String until = '',
-    File? image,
+    Uint8List? image,
   }) async {
     String? attachmentPath;
     if (image != null) {
       final ownerId = requireUser.id;
-      final extension = image.path.toLowerCase().endsWith('.png')
-          ? 'png'
-          : 'jpg';
+      const extension = 'jpg';
       attachmentPath = '$ownerId/bulk-messages/${const Uuid().v4()}.$extension';
-      await client.storage.from('auction-media').upload(attachmentPath, image);
+      await client.storage.from('auction-media').uploadBinary(attachmentPath, image);
     }
     final result = await client.functions.invoke(
       'order-messaging',

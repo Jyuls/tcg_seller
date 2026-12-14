@@ -1,11 +1,16 @@
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:gal/gal.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 class GalleryService {
-  static Future<void> saveImagesToGallery(List<File> images) async {
+  static Future<void> saveImagesToGallery(List<Uint8List> images) async {
     if (images.isEmpty) return;
+    if (kIsWeb) {
+      throw UnsupportedError('Guardar directamente en la galerÃ­a no estÃ¡ disponible en web.');
+    }
 
     final hasPermission = await _requestGalleryPermission();
 
@@ -14,11 +19,12 @@ class GalleryService {
     }
 
     for (final image in images) {
-      await Gal.putImage(image.path, album: 'TCG Seller');
+      await Gal.putImage(image, album: 'TCG Seller');
     }
   }
 
   static Future<bool> _requestGalleryPermission() async {
+    if (kIsWeb) return false;
     if (Platform.isAndroid) {
       final photosStatus = await Permission.photos.request();
 

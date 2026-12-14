@@ -1,5 +1,6 @@
-import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -37,7 +38,7 @@ class _ChatOrderEditorScreenState extends ConsumerState<ChatOrderEditorScreen> {
   int step = 0;
   bool saving = false;
   String mode = 'manual';
-  File? image;
+  Uint8List? image;
   List<Map<String, dynamic>> locations = const [];
   List<Map<String, dynamic>> claimable = const [];
   List<Map<String, dynamic>> selectedItems = [];
@@ -107,10 +108,11 @@ class _ChatOrderEditorScreenState extends ConsumerState<ChatOrderEditorScreen> {
       imageQuality: 88,
     );
     if (selected == null) return;
+    final bytes = await selected.readAsBytes();
     setState(() {
       mode = 'manual';
       selectedItems = [];
-      image = File(selected.path);
+      image = bytes;
     });
   }
 
@@ -301,7 +303,7 @@ class _ChatOrderEditorScreenState extends ConsumerState<ChatOrderEditorScreen> {
       children: [
         Expanded(
           child: FilledButton.icon(
-            onPressed: () => pickPhoto(ImageSource.camera),
+            onPressed: kIsWeb ? null : () => pickPhoto(ImageSource.camera),
             icon: const Icon(Icons.photo_camera),
             label: const Text('Tomar foto'),
           ),
@@ -321,7 +323,7 @@ class _ChatOrderEditorScreenState extends ConsumerState<ChatOrderEditorScreen> {
       AppCard(
         child: ClipRRect(
           borderRadius: BorderRadius.circular(16),
-          child: Image.file(image!, height: 180, fit: BoxFit.cover),
+          child: Image.memory(image!, height: 180, fit: BoxFit.cover),
         ),
       ),
     TextField(

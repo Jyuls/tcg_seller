@@ -1,4 +1,5 @@
 import { adminClient, corsHeaders, response } from '../_shared/core.ts'
+import { parseBidAmount, recomputeAuctionItemBids } from '../_shared/auction_bids.ts'
 
 function hex(bytes: Uint8Array) { return [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('') }
 
@@ -17,15 +18,12 @@ async function eventId(payload: unknown) {
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)))))
 }
 
-function validAmount(message: string) {
-  const match = message.match(/^\s*\$?\s*([0-9]+)\s*$/)
-  if (!match) return null
-  const amount = Number(match[1])
-  return Number.isSafeInteger(amount) ? amount : null
-}
-
 async function processFeedChange(client: ReturnType<typeof adminClient>, pageId: string, change: Record<string, any>) {
-  if (change.field !== 'feed' || change.value?.item !== 'comment' || change.value?.verb !== 'add') return
+  if (
+    change.field !== 'feed' ||
+    change.value?.item !== 'comment' ||
+    !['add', 'edited'].includes(String(change.value?.verb))
+  ) return
   const value = change.value
   const rawIds = [value.parent_id, value.post_id].filter(Boolean).map(String)
   const photoIds = [...new Set(rawIds.flatMap((id) => [id, id.split('_').at(-1)!]))]
@@ -38,11 +36,6 @@ async function processFeedChange(client: ReturnType<typeof adminClient>, pageId:
   const created = typeof value.created_time === 'number'
     ? new Date(value.created_time * 1000)
     : new Date(value.created_time ?? Date.now())
-  const amount = validAmount(String(value.message ?? ''))
-  const beforeClose = created.getTime() < new Date(publication.ends_at).getTime()
-  const onGrid = amount !== null && amount >= publication.starting_bid && (amount - publication.starting_bid) % publication.bid_increment === 0
-  const valid = amount !== null && beforeClose && onGrid
-  const rejection = amount === null ? 'format' : !beforeClose ? 'after_close' : !onGrid ? 'minimum_bid' : null
   const { data: comment, error } = await client.from('meta_comments').upsert({
     publication_item_id: item.id,
     meta_comment_id: String(value.comment_id),
@@ -53,28 +46,18 @@ async function processFeedChange(client: ReturnType<typeof adminClient>, pageId:
     raw_payload: value,
   }, { onConflict: 'meta_comment_id' }).select().single()
   if (error) throw error
+  const amount = parseBidAmount(String(value.message ?? ''))
   if (amount !== null) {
     await client.from('bids').upsert({
       comment_id: comment.id,
       publication_item_id: item.id,
       amount,
       meta_created_at: created.toISOString(),
-      is_valid: valid,
-      rejection_reason: rejection,
+      is_valid: false,
+      rejection_reason: null,
     }, { onConflict: 'comment_id' })
   }
-  const { data: highest } = await client.from('bids')
-    .select('comment_id,amount')
-    .eq('publication_item_id', item.id)
-    .eq('is_valid', true)
-    .order('amount', { ascending: false })
-    .order('meta_created_at', { ascending: true })
-    .limit(1)
-    .maybeSingle()
-  await client.from('publication_items').update({
-    winning_comment_id: highest?.comment_id ?? null,
-    winning_amount: highest?.amount ?? null,
-  }).eq('id', item.id)
+  await recomputeAuctionItemBids(client, publication, item.id)
 }
 
 Deno.serve(async (req) => {

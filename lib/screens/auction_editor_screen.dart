@@ -1,7 +1,9 @@
-import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:timezone/timezone.dart' as tz;
 
@@ -30,7 +32,7 @@ class _AuctionEditorScreenState extends ConsumerState<AuctionEditorScreen> {
   final bodyController = TextEditingController();
   final startingController = TextEditingController(text: '5');
   final minimumController = TextEditingController(text: '5');
-  final images = <File>[];
+  final images = <Uint8List>[];
   late DateTime startsAt;
   late DateTime endsAt;
   int step = 0;
@@ -105,8 +107,21 @@ class _AuctionEditorScreenState extends ConsumerState<AuctionEditorScreen> {
   }
 
   Future<void> openCamera() async {
+    if (kIsWeb) {
+      final selected = await ImagePicker().pickMultiImage(imageQuality: 90);
+      if (!mounted || selected.isEmpty) return;
+      final available = 30 - images.length;
+      final bytes = await Future.wait(
+        selected.take(available).map((file) => file.readAsBytes()),
+      );
+      setState(() {
+        images.addAll(bytes);
+        capturedMinimum = int.tryParse(minimumController.text) ?? 5;
+      });
+      return;
+    }
     final minimum = int.tryParse(minimumController.text) ?? 5;
-    final result = await Navigator.of(context).push<List<File>>(
+    final result = await Navigator.of(context).push<List<Uint8List>>(
       MaterialPageRoute(
         builder: (_) => ManualAuctionCameraScreen(
           appState: widget.appState,
@@ -430,13 +445,13 @@ class _AuctionEditorScreenState extends ConsumerState<AuctionEditorScreen> {
                   );
                 },
                 itemBuilder: (context, index) => Padding(
-                  key: ValueKey(images[index].path),
+                  key: ValueKey(index),
                   padding: const EdgeInsets.only(right: 8),
                   child: Stack(
                     children: [
                       ClipRRect(
                         borderRadius: BorderRadius.circular(14),
-                        child: Image.file(
+                        child: Image.memory(
                           images[index],
                           width: 92,
                           height: 116,
@@ -463,7 +478,7 @@ class _AuctionEditorScreenState extends ConsumerState<AuctionEditorScreen> {
             width: double.infinity,
             child: FilledButton.icon(
               onPressed: images.length >= 30 ? null : openCamera,
-              icon: const Icon(Icons.camera_alt),
+              icon: Icon(kIsWeb ? Icons.photo_library : Icons.camera_alt),
               label: Text(
                 images.isEmpty ? 'Abrir cámara' : 'Agregar fotografías',
               ),
@@ -484,7 +499,7 @@ class _AuctionEditorScreenState extends ConsumerState<AuctionEditorScreen> {
             if (images.isNotEmpty)
               ClipRRect(
                 borderRadius: BorderRadius.circular(16),
-                child: Image.file(
+                child: Image.memory(
                   images.first,
                   height: 210,
                   width: double.infinity,

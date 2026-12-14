@@ -8,6 +8,7 @@
   template,
   verifyCron,
 } from '../_shared/core.ts'
+import { parseBidAmount, recomputeAuctionItemBids } from '../_shared/auction_bids.ts'
 
 type Client = ReturnType<typeof adminClient>
 
@@ -31,11 +32,17 @@ function confirmationCode() {
   return [...bytes].map((byte) => alphabet[byte % alphabet.length]).join('')
 }
 
-function validAmount(message: string) {
-  const match = message.match(/^\s*\$?\s*([0-9]+)\s*(?:pesos?|mxn)?\s*$/i)
-  if (!match) return null
-  const amount = Number(match[1])
-  return Number.isSafeInteger(amount) ? amount : null
+function metaContextError(context: string, error: any) {
+  const wrapped = new Error(`${context}: ${error?.message ?? String(error)}`)
+  Object.assign(wrapped, {
+    code: error?.code,
+    error_subcode: error?.error_subcode,
+    error_user_title: error?.error_user_title,
+    error_user_msg: error?.error_user_msg,
+    fbtrace_id: error?.fbtrace_id,
+    http_status: error?.http_status,
+  })
+  return wrapped
 }
 
 function hourLabel(value: string) {
@@ -76,6 +83,26 @@ async function alert(
   })
 }
 
+async function claimPublishJob(client: Client, publicationId: string, ownerId: string) {
+  const { data, error } = await client
+    .from('automation_jobs')
+    .update({
+      status: 'running',
+      locked_at: new Date().toISOString(),
+      attempts: 1,
+      last_error: null,
+    })
+    .eq('owner_id', ownerId)
+    .eq('kind', 'publish_auction')
+    .eq('entity_id', publicationId)
+    .eq('idempotency_key', `publish:${publicationId}`)
+    .eq('status', 'pending')
+    .select('id')
+    .maybeSingle()
+  if (error) throw error
+  return data
+}
+
 async function attachmentPhotoIds(postId: string, token: string) {
   const payload = await graph(
     `${postId}?fields=attachments.limit(100){target,subattachments.limit(100){target}}`,
@@ -96,7 +123,22 @@ async function publishAuction(client: Client, publicationId: string) {
     .eq('id', publicationId)
     .single()
   if (error || !publication) throw error ?? new Error('PublicaciÃ³n inexistente')
-  if (publication.meta_post_id && publication.status === 'active') return
+  if (publication.meta_post_id) {
+    if (publication.status !== 'active') {
+      await client
+        .from('publications')
+        .update({ status: 'active', last_error: null })
+        .eq('id', publicationId)
+    }
+    await client.from('automation_jobs').upsert({
+      owner_id: publication.owner_id,
+      kind: 'close_auction',
+      entity_id: publicationId,
+      run_at: new Date(new Date(publication.ends_at).getTime() + 60_000).toISOString(),
+      idempotency_key: `close:${publicationId}`,
+    }, { onConflict: 'idempotency_key' })
+    return
+  }
   if (publication.publication_type && publication.publication_type !== 'auction') {
     throw new Error('SÃ³lo se publican subastas desde este MVP')
   }
@@ -107,7 +149,6 @@ async function publishAuction(client: Client, publicationId: string) {
     .eq('publication_id', publicationId)
     .order('position')
   if (!items?.length) throw new Error('La publicaciÃ³n no tiene fotografÃ­as')
-
   const token = await pageToken(client, publication.page_id)
   await client
     .from('publications')
@@ -116,18 +157,22 @@ async function publishAuction(client: Client, publicationId: string) {
 
   const mediaIds: string[] = []
   for (const item of items) {
-    if (item.meta_photo_id) {
-      mediaIds.push(item.meta_photo_id)
-      continue
-    }
+    // Unpublished Page photos are temporary and expire. Always upload fresh
+    // media for a publish attempt instead of reusing IDs saved by a failed
+    // attempt or an old draft.
     const { data: signed, error: signedError } = await client.storage
       .from('auction-media')
       .createSignedUrl(item.storage_path, 3600)
     if (signedError) throw signedError
-    const photo = await graph(`${publication.facebook_pages.meta_page_id}/photos`, token, {
-      method: 'POST',
-      body: new URLSearchParams({ url: signed.signedUrl, published: 'false' }),
-    })
+    let photo: Record<string, any>
+    try {
+      photo = await graph(`${publication.facebook_pages.meta_page_id}/photos`, token, {
+        method: 'POST',
+        body: new URLSearchParams({ url: signed.signedUrl, published: 'false' }),
+      })
+    } catch (error) {
+      throw metaContextError(`Meta rechazÃ³ la foto ${item.position + 1} al cargarla`, error)
+    }
     await client
       .from('publication_items')
       .update({ meta_photo_id: photo.id, upload_status: 'uploaded' })
@@ -139,10 +184,37 @@ async function publishAuction(client: Client, publicationId: string) {
   mediaIds.forEach((id, index) =>
     postBody.set(`attached_media[${index}]`, JSON.stringify({ media_fbid: id }))
   )
-  const post = await graph(`${publication.facebook_pages.meta_page_id}/feed`, token, {
-    method: 'POST',
-    body: postBody,
-  })
+  let post: Record<string, any>
+  try {
+    post = await graph(`${publication.facebook_pages.meta_page_id}/feed`, token, {
+      method: 'POST',
+      body: postBody,
+    })
+  } catch (error) {
+    throw metaContextError(`Meta rechazÃ³ la creaciÃ³n de la publicaciÃ³n con ${mediaIds.length} fotos`, error)
+  }
+
+  // Persist Meta's post ID immediately. A concurrent/retried invocation can
+  // then detect that publication succeeded and avoid creating a duplicate.
+  const publishedAt = publication.published_at ?? new Date().toISOString()
+  const { error: publicationUpdateError } = await client
+    .from('publications')
+    .update({
+      status: 'active',
+      meta_post_id: post.id,
+      published_at: publishedAt,
+      last_error: null,
+    })
+    .eq('id', publicationId)
+  if (publicationUpdateError) throw publicationUpdateError
+
+  await client.from('automation_jobs').upsert({
+    owner_id: publication.owner_id,
+    kind: 'close_auction',
+    entity_id: publicationId,
+    run_at: new Date(new Date(publication.ends_at).getTime() + 60_000).toISOString(),
+    idempotency_key: `close:${publicationId}`,
+  }, { onConflict: 'idempotency_key' })
 
   const finalPhotoIds = await attachmentPhotoIds(post.id, token).catch(() => [])
   for (let index = 0; index < items.length && index < finalPhotoIds.length; index++) {
@@ -152,23 +224,6 @@ async function publishAuction(client: Client, publicationId: string) {
       .eq('id', items[index].id)
   }
 
-  await client
-    .from('publications')
-    .update({
-      status: 'active',
-      meta_post_id: post.id,
-      published_at: publication.published_at ?? new Date().toISOString(),
-      last_error: null,
-    })
-    .eq('id', publicationId)
-
-  await client.from('automation_jobs').upsert({
-    owner_id: publication.owner_id,
-    kind: 'close_auction',
-    entity_id: publicationId,
-    run_at: new Date(new Date(publication.ends_at).getTime() + 60_000).toISOString(),
-    idempotency_key: `close:${publicationId}`,
-  }, { onConflict: 'idempotency_key' })
 }
 
 async function allComments(photoId: string, token: string) {
@@ -191,15 +246,7 @@ async function storeCommentAndBid(
   raw: Record<string, any>,
 ) {
   const created = new Date(raw.created_time as string)
-  const amount = validAmount(String(raw.message ?? ''))
-  const beforeClose = created.getTime() < new Date(publication.ends_at).getTime()
-  const onGrid = amount !== null &&
-    amount >= publication.starting_bid &&
-    (amount - publication.starting_bid) % publication.bid_increment === 0
-  const isValid = amount !== null && beforeClose && onGrid
-  const rejection = amount === null ? 'format' : !beforeClose ? 'after_close' : !onGrid
-    ? 'minimum_bid'
-    : null
+  const amount = parseBidAmount(String(raw.message ?? ''))
   const { data: stored, error } = await client.from('meta_comments').upsert({
     publication_item_id: item.id,
     meta_comment_id: String(raw.id),
@@ -216,31 +263,11 @@ async function storeCommentAndBid(
       publication_item_id: item.id,
       amount,
       meta_created_at: created.toISOString(),
-      is_valid: isValid,
-      rejection_reason: rejection,
+      is_valid: false,
+      rejection_reason: null,
     }, { onConflict: 'comment_id' })
   }
-  return { ...stored, amount, is_valid: isValid }
-}
-
-async function refreshWinner(client: Client, itemId: string) {
-  const { data: highest } = await client
-    .from('bids')
-    .select('comment_id,amount')
-    .eq('publication_item_id', itemId)
-    .eq('is_valid', true)
-    .order('amount', { ascending: false })
-    .order('meta_created_at', { ascending: true })
-    .limit(1)
-    .maybeSingle()
-  await client
-    .from('publication_items')
-    .update({
-      winning_comment_id: highest?.comment_id ?? null,
-      winning_amount: highest?.amount ?? null,
-      resolution_status: highest ? 'open' : 'open',
-    })
-    .eq('id', itemId)
+  return { ...stored, amount }
 }
 
 async function syncAuction(client: Client, publicationId: string) {
@@ -291,8 +318,132 @@ async function syncAuction(client: Client, publicationId: string) {
       .from('publication_items')
       .update({ comment_count: comments.length })
       .eq('id', item.id)
-    await refreshWinner(client, item.id)
+    await recomputeAuctionItemBids(client, publication, item.id)
   }
+}
+
+function invalidBidReply(comment: Record<string, any>) {
+  const next = Number(comment.bid_next_minimum)
+  const highest = comment.bid_previous_highest == null
+    ? null
+    : Number(comment.bid_previous_highest)
+  if (comment.bid_validation_reason === 'format') {
+    return 'format'
+  }
+  if (comment.bid_validation_reason === 'repeated_bid') {
+    return `Esa cantidad ya la ofreciÃ³ otra persona. La siguiente puja mÃ­nima es $${next}. Puedes editar tu comentario o publicar uno nuevo con ese monto.`
+  }
+  if (comment.bid_validation_reason === 'below_current') {
+    return `Cuando publicaste tu comentario, la puja mÃ¡s alta era $${highest}. La siguiente puja mÃ­nima es $${next}. Puedes editar tu comentario o publicar uno nuevo con ese monto.`
+  }
+  if (comment.bid_validation_reason === 'minimum_bid') {
+    if (highest === null) {
+      return `La puja mÃ­nima de inicio es $${next}. Puedes editar tu comentario o publicar uno nuevo con ese monto.`
+    }
+    return `La puja mÃ¡s alta al momento de tu comentario era $${highest}. La siguiente puja mÃ­nima es $${next}. Puedes editar tu comentario o publicar uno nuevo con ese monto.`
+  }
+  return null
+}
+
+async function reviewAuctionBids(client: Client) {
+  const { data: publications, error } = await client
+    .from('publications')
+    .select('id,owner_id,page_id,meta_post_id,publication_type,status')
+    .eq('publication_type', 'auction')
+    .eq('status', 'active')
+    .not('meta_post_id', 'is', null)
+  if (error) throw error
+
+  let reviewed = 0
+  let replied = 0
+  for (const publication of publications ?? []) {
+    await syncAuction(client, publication.id)
+    const token = await pageToken(client, publication.page_id)
+    const { data: items, error: itemError } = await client
+      .from('publication_items')
+      .select('id')
+      .eq('publication_id', publication.id)
+    if (itemError) throw itemError
+
+    for (const item of items ?? []) {
+      await recomputeAuctionItemBids(client, publication, item.id, true)
+      const { data: comments, error: commentError } = await client
+        .from('meta_comments')
+        .select('id,meta_comment_id,meta_created_at,bid_validation_reason,bid_previous_highest,bid_next_minimum')
+        .eq('publication_item_id', item.id)
+        .is('bid_reply_sent_at', null)
+        .is('bid_reply_kind', null)
+        .not('bid_validation_reason', 'is', null)
+        .lte('meta_created_at', new Date(Date.now() - 5 * 60_000).toISOString())
+        .order('meta_created_at', { ascending: true })
+      if (commentError) throw commentError
+
+      for (const comment of comments ?? []) {
+        const reason = comment.bid_validation_reason
+        if (reason === 'after_close') continue
+        const message = invalidBidReply(comment)
+        if (!message) continue
+        reviewed++
+        const replyText = message === 'format'
+          ? 'No pude identificar una cantidad vÃ¡lida en tu comentario. Escribe solo el monto, por ejemplo: $10.'
+          : message
+        const { data: claimed, error: claimError } = await client
+          .from('meta_comments')
+          .update({ bid_reply_kind: `sending:${reason}` })
+          .eq('id', comment.id)
+          .is('bid_reply_kind', null)
+          .select('id')
+          .maybeSingle()
+        if (claimError) throw claimError
+        if (!claimed) continue
+        let reply: Record<string, any>
+        try {
+          reply = await graph(`${comment.meta_comment_id}/comments`, token, {
+            method: 'POST',
+            body: new URLSearchParams({ message: replyText }),
+          })
+        } catch (replyError) {
+          await client
+            .from('meta_comments')
+            .update({ bid_reply_kind: null })
+            .eq('id', comment.id)
+            .eq('bid_reply_kind', `sending:${reason}`)
+          await alert(
+            client,
+            publication.owner_id,
+            'error',
+            'invalid_bid_reply_failed',
+            'No se pudo responder una puja invÃ¡lida',
+            replyError.message ?? String(replyError),
+            publication.id,
+          )
+          continue
+        }
+        const { error: replyUpdateError } = await client
+          .from('meta_comments')
+          .update({
+            bid_reply_meta_id: reply.id,
+            bid_reply_kind: reason,
+            bid_reply_sent_at: new Date().toISOString(),
+          })
+          .eq('id', comment.id)
+        if (replyUpdateError) {
+          await alert(
+            client,
+            publication.owner_id,
+            'error',
+            'invalid_bid_reply_record_failed',
+            'Se respondió una puja, pero no se pudo guardar el registro',
+            replyUpdateError.message ?? String(replyUpdateError),
+            publication.id,
+          )
+          continue
+        }
+        replied++
+      }
+    }
+  }
+  return { publications: publications?.length ?? 0, reviewed, replied }
 }
 
 async function remindAuction(client: Client, publicationId: string, force = false) {
@@ -882,6 +1033,91 @@ Deno.serve(async (req) => {
       return response({ ok: true, synced: active?.length ?? 0 })
     }
 
+    if (body.action === 'validate_bids') {
+      if (!cron) return response({ error: 'No autorizado' }, 403)
+      return response({ ok: true, result: await reviewAuctionBids(client) })
+    }
+
+    if (body.action === 'extend') {
+      if (!userId) return response({ error: 'No autorizado' }, 403)
+      const { data: publication, error } = await client
+        .from('publications')
+        .select('owner_id,publication_type,status,meta_post_id,ends_at,page_id')
+        .eq('id', body.publication_id)
+        .eq('owner_id', userId)
+        .single()
+      if (error || !publication) return response({ error: 'Subasta no encontrada' }, 404)
+      if (publication.publication_type !== 'auction' ||
+          publication.status !== 'active' || !publication.meta_post_id) {
+        return response({ error: 'Solo se pueden extender subastas activas publicadas en Facebook.' }, 409)
+      }
+
+      const endsAt = new Date(String(body.ends_at ?? ''))
+      const updatedBody = String(body.body ?? '').trim()
+      if (!Number.isFinite(endsAt.getTime()) ||
+          endsAt <= new Date(publication.ends_at) || !updatedBody) {
+        return response({ error: 'La nueva fecha o el texto de Facebook no son válidos.' }, 400)
+      }
+
+      const token = await pageToken(client, publication.page_id)
+      await graph(publication.meta_post_id, token, {
+        method: 'POST',
+        body: new URLSearchParams({ message: updatedBody }),
+      })
+      const endsAtIso = endsAt.toISOString()
+      const { error: updateError } = await client
+        .from('publications')
+        .update({ ends_at: endsAtIso, body: updatedBody, last_error: null })
+        .eq('id', body.publication_id)
+        .eq('owner_id', userId)
+      if (updateError) throw updateError
+
+      const { error: jobError } = await client.from('automation_jobs').upsert({
+        owner_id: userId,
+        kind: 'close_auction',
+        entity_id: body.publication_id,
+        run_at: new Date(endsAt.getTime() + 60_000).toISOString(),
+        status: 'pending',
+        attempts: 0,
+        last_error: null,
+        locked_at: null,
+        completed_at: null,
+        idempotency_key: `close:${body.publication_id}`,
+      }, { onConflict: 'idempotency_key' })
+      if (jobError) throw jobError
+      return response({ ok: true, ends_at: endsAtIso })
+    }
+
+    if (body.action === 'publish') {
+      if (cron || !userId) return response({ error: 'No autorizado' }, 403)
+      const job = await claimPublishJob(client, body.publication_id, userId)
+      if (!job) return response({ ok: true, already_processing: true })
+
+      try {
+        await publishAuction(client, body.publication_id)
+        const { error: completeError } = await client
+          .from('automation_jobs')
+          .update({
+            status: 'completed',
+            completed_at: new Date().toISOString(),
+            last_error: null,
+          })
+          .eq('id', job.id)
+        if (completeError) throw completeError
+      } catch (error) {
+        await client
+          .from('automation_jobs')
+          .update({
+            status: 'pending',
+            run_at: new Date(Date.now() + 2 * 60_000).toISOString(),
+            last_error: error.message ?? String(error),
+          })
+          .eq('id', job.id)
+        throw error
+      }
+      return response({ ok: true })
+    }
+
     if (body.publication_id) {
       const { data: publication } = await client
         .from('publications')
@@ -891,7 +1127,7 @@ Deno.serve(async (req) => {
       if (!cron && publication?.owner_id !== userId) return response({ error: 'No autorizado' }, 403)
       if (body.action === 'close') await closeAuction(client, body.publication_id)
       else if (body.action === 'remind') await remindAuction(client, body.publication_id, Boolean(body.force))
-      else await publishAuction(client, body.publication_id)
+      else return response({ error: 'AcciÃ³n invÃ¡lida' }, 400)
       return response({ ok: true })
     }
 
@@ -959,7 +1195,13 @@ Deno.serve(async (req) => {
       error: error.message ?? String(error),
       code: error.code ?? 'automation_failed',
       type: error.type ?? 'AutomationError',
-      details: error.error_subcode ? { subcode: error.error_subcode } : undefined,
+      details: {
+        subcode: error.error_subcode,
+        user_title: error.error_user_title,
+        user_message: error.error_user_msg,
+        fbtrace_id: error.fbtrace_id,
+        http_status: error.http_status,
+      },
     }, 500)
   }
 })

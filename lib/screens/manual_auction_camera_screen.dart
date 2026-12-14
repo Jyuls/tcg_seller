@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -29,7 +28,7 @@ class _ManualAuctionCameraScreenState extends State<ManualAuctionCameraScreen> {
 
   CameraController? controller;
   List<CameraDescription> cameras = [];
-  List<File> capturedImages = [];
+  List<Uint8List> capturedImages = [];
 
   bool isLoading = true;
   bool isCapturing = false;
@@ -136,7 +135,7 @@ class _ManualAuctionCameraScreenState extends State<ManualAuctionCameraScreen> {
     }
   }
 
-  Future<File> _capturePreviewAsImage() async {
+  Future<Uint8List> _capturePreviewAsImage() async {
     final boundary =
         previewKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
 
@@ -198,13 +197,9 @@ class _ManualAuctionCameraScreenState extends State<ManualAuctionCameraScreen> {
 
     final Uint8List bytes = byteData.buffer.asUint8List();
 
-    final tempDirectory = Directory.systemTemp;
-    final fileName = 'subasta_${DateTime.now().millisecondsSinceEpoch}.png';
-    final file = File('${tempDirectory.path}/$fileName');
 
-    await file.writeAsBytes(bytes, flush: false);
 
-    return file;
+    return bytes;
   }
 
   void _scrollThumbnailsToEnd() {
@@ -222,11 +217,7 @@ class _ManualAuctionCameraScreenState extends State<ManualAuctionCameraScreen> {
   void _deleteLastImage() {
     if (capturedImages.isEmpty || isSaving) return;
 
-    final lastImage = capturedImages.removeLast();
-
-    if (lastImage.existsSync()) {
-      lastImage.deleteSync();
-    }
+    capturedImages.removeLast();
 
     setState(() {});
     _scrollThumbnailsToEnd();
@@ -695,7 +686,7 @@ class _BigOverlayText extends StatelessWidget {
 }
 
 class _BottomCameraBar extends StatelessWidget {
-  final List<File> images;
+  final List<Uint8List> images;
   final ScrollController thumbnailsController;
   final bool isCapturing;
   final bool isSaving;
@@ -770,7 +761,7 @@ class _BottomCameraBar extends StatelessWidget {
                         ),
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(10),
-                          child: Image.file(
+                          child: Image.memory(
                             images[index],
                             width: 52,
                             height: 62,

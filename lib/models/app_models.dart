@@ -205,6 +205,7 @@ class Customer {
 
 class OrderSummary {
   final String id;
+  final DateTime createdAt;
   final String customerId;
   final String customerName;
   final int total;
@@ -224,6 +225,7 @@ class OrderSummary {
 
   const OrderSummary({
     required this.id,
+    required this.createdAt,
     required this.customerId,
     required this.customerName,
     required this.total,
@@ -243,6 +245,7 @@ class OrderSummary {
   });
   factory OrderSummary.fromJson(Map<String, dynamic> json) => OrderSummary(
     id: json['id'] as String,
+    createdAt: DateTime.parse(json['created_at'] as String).toLocal(),
     customerId: json['customer_id'] as String,
     customerName:
         (json['customers'] as Map<String, dynamic>?)?['display_name']

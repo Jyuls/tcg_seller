@@ -54,6 +54,7 @@ Deno.serve(async (req) => {
     const { data: pages } = await pagesQuery
     let syncedConversations = 0
     let syncedMessages = 0
+    let customersCreated = 0
 
     for (const page of pages ?? []) {
       const token = await pageToken(client, page.id)
@@ -75,6 +76,7 @@ Deno.serve(async (req) => {
           : 'Cliente de Messenger'
         const messages = thread.messages?.data ?? []
         const lastIncoming = newestIncoming(messages, page.meta_page_id)
+        if (!lastIncoming) continue
         const canMessageUntil = lastIncoming
           ? new Date(lastIncoming.getTime() + 24 * 60 * 60 * 1000).toISOString()
           : null
@@ -96,6 +98,7 @@ Deno.serve(async (req) => {
             .select()
             .single()
           if (customerError) throw customerError
+          customersCreated++
           const { data: createdIdentity, error: identityError } = await client
             .from('customer_meta_identities')
             .insert({
@@ -169,6 +172,7 @@ Deno.serve(async (req) => {
       ok: true,
       conversations: syncedConversations,
       messages: syncedMessages,
+      customers_created: customersCreated,
     })
   } catch (error) {
     if (error instanceof Response) return error
